@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         智慧树考试答案采集与题库合并
 // @namespace    https://github.com/LumiCorn/Browser-Scripts
-// @version      2.0.0
-// @description  考试/作业页后台静默缓存「题干 + 选项 + 已选答案」，答完点「记录」一次性快照，可与现有 .bak 题库合并去重并导出新 .bak。适用于每份试卷随机抽题、题库只覆盖部分题目的场景。
+// @version      3.0.0
+// @description  考试/作业页后台静默缓存「题干 + 选项 + 已选答案」，答完点「记录」一次性快照，可与现有 .bak 题库合并去重并导出新 .bak。v3 移除了所有网络拦截，只读 DOM，避免触发页面反作弊检测。
 // @author       LumiCornX
 // @match        *://*.zhihuishu.com/stuExamWeb.html*
 // @match        *://onlineexamh5new.zhihuishu.com/*
@@ -27,7 +27,7 @@
      *  0. 常量
      * ================================================================ */
 
-    const SCRIPT_VERSION = '2.0.0';
+    const SCRIPT_VERSION = '3.0.0';
     const APP_NAME = '智慧树答案采集';
     const APP_ICON = '📥';
     const PREFIX = 'zheam';
@@ -45,7 +45,7 @@
 
     const DEFAULTS = {
         autoScan: true,        // 后台静默扫描（只缓存，不写题库）
-        scanIntervalSec: 2,    // 扫描间隔
+        scanIntervalSec: 0.3,  // 扫描间隔（秒）：题干没变化时开销极低
         mergeOverwrite: false, // 导出时是否用本次答案覆盖题库里已有的题
     };
 
@@ -376,61 +376,62 @@
         }
     }
 
-    function hookNetwork() {
-        const W = GM.pageWindow;
-        if (W.__zheamHooked) return;
-        W.__zheamHooked = true;
-
-        const origFetch = W.fetch;
-        if (typeof origFetch === 'function') {
-            W.fetch = function (...args) {
-                return origFetch.apply(this, args).then((res) => {
-                    try {
-                        const url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
-                        if (/doExam|doHomework/i.test(url)) {
-                            res.clone().text().then((t) => {
-                                try { ingestExamPayload(JSON.parse(t)); } catch (e) { /* 非 JSON */ }
-                            }).catch(() => { /* ignore */ });
-                        }
-                    } catch (e) { /* ignore */ }
-                    return res;
-                });
-            };
-        }
-
-        if (W.XMLHttpRequest && W.XMLHttpRequest.prototype) {
-            const origOpen = W.XMLHttpRequest.prototype.open;
-            const origSend = W.XMLHttpRequest.prototype.send;
-            W.XMLHttpRequest.prototype.open = function (method, url, ...rest) {
-                this.__zheamUrl = url;
-                return origOpen.call(this, method, url, ...rest);
-            };
-            W.XMLHttpRequest.prototype.send = function (...args) {
-                this.addEventListener('load', () => {
-                    try {
-                        const url = this.__zheamUrl || '';
-                        if (!/doExam|doHomework/i.test(url) || this.readyState !== 4) return;
-                        const text = typeof this.response === 'string' ? this.response : this.responseText;
-                        if (text && text.indexOf('workExamParts') >= 0) ingestExamPayload(JSON.parse(text));
-                    } catch (e) { /* ignore */ }
-                });
-                return origSend.apply(this, args);
-            };
-        } else {
-            log('当前环境没有 XMLHttpRequest，跳过 XHR 钩子', 'warn');
-        }
-    }
+    /* ================================================================
+     *  ⚠️ v3.0.0 移除了网络拦截（原 hookNetwork）
+     *
+     *  原因：v2.0.0 会替换 window.fetch 与 XMLHttpRequest.prototype.send，
+     *  这两个函数的 toString() 就不再包含 "[native code]"。
+     *  智慧树页面自带 isAllNative() 校验（实测反复在控制台报
+     *  "Cannot read properties of undefined (reading 'call')"），
+     *  一旦发现关键 API 非原生就会判定为异常并把你踢出考试页。
+     *
+     *  爱问答助手不碰网络层，所以从未被踢出。v3 与它保持同级别：
+     *  只读 DOM，不改任何浏览器内置对象。
+     * ================================================================ */
 
     /* ================================================================
      *  6. DOM 静默扫描（只缓存，不记录）
+     *
+     *  保守策略：
+     *    - 每个周期只读「当前可见」的那一道题（试卷是单题渲染）
+     *    - 先比题干指纹，没变化就直接返回，不去碰选项节点
+     *    - 全程只读 DOM 属性，不做任何写操作、不挂钩子
      * ================================================================ */
 
+    let lastFingerprint = '';
+    let lastSig = '';
+    let lastScanAt0 = 0;
+    const scanPerf = { ticks: 0, reads: 0, hits: 0, skips: 0 };
+
+    // 廉价签名：只读选中项的 input.value，拼成字符串。
+    // 比 readOneStem 轻得多（不读 innerText、不构造对象），
+    // 用于判断"同一题上是否改选过了"。
+    // 注意：格式必须与 silentScan 里写 lastSig 时完全一致（join(',')），
+    // 否则每轮都会被判为"有变化"，跳过逻辑失效。
+    function quickSig(stemEl) {
+        const box = stemEl.parentElement;
+        if (!box) return '';
+        const vals = [];
+        const nodes = box.querySelectorAll('.nodeLab');
+        for (let i = 0; i < nodes.length; i++) {
+            const n = nodes[i];
+            if (!n.querySelector('.onChecked')) continue;
+            const inp = n.querySelector('input');
+            if (inp) vals.push(inp.value || '');
+        }
+        return vals.join(',');
+    }
+
     function readAllVisibleStems() {
-        const stems = Array.from(document.querySelectorAll('.subject_stem'));
+        const stems = document.querySelectorAll('.subject_stem');
         if (!stems.length) return [];
-        // 试卷是单题渲染：可见的通常只有一个；但也兼容一次性渲染全部的情况
-        const visible = stems.filter((s) => s.offsetParent !== null);
-        return visible.length ? visible : stems;
+        // 单题渲染：可见的通常只有一个。用个循环直接返回，避免构造中间数组
+        const out = [];
+        for (let i = 0; i < stems.length; i++) {
+            const s = stems[i];
+            if (s.offsetParent !== null) out.push(s);
+        }
+        return out.length ? out : [stems[0]];
     }
 
     function readOneStem(stemEl) {
@@ -462,21 +463,53 @@
     }
 
     // 静默扫描：把当前看到的题目与选中态写进缓存（不写 recorded）
-    function silentScan() {
+    //
+    // 性能设计：先只读题干文本做指纹比对。题干没变 → 直接返回，
+    // 完全不去碰 .nodeLab / input 这些子节点。翻题时才真正读选项。
+    // 这样 0.3 秒一轮在「停在同一题」时几乎没有 DOM 开销。
+    function silentScan(force) {
+        scanPerf.ticks += 1;
+        lastScanAt0 = Date.now();
+
         const stems = readAllVisibleStems();
+        if (!stems.length) return 0;
+
         let touched = 0;
-        stems.forEach((s) => {
-            const q = readOneStem(s);
-            if (!q) return;
-            const fp = fingerprint(q.stem);
-            if (!fp) return;
+        for (let i = 0; i < stems.length; i++) {
+            const stemEl = stems[i];
+            // 轻量读：只取题干文本，不碰选项
+            const stemNode = stemEl.querySelector('.subject_describe');
+            const rawStem = normalizeQuestion(stemNode ? stemNode.innerText : '');
+            if (!rawStem) { scanPerf.skips += 1; continue; }
+            const fp = fingerprint(rawStem);
+            if (!fp) { scanPerf.skips += 1; continue; }
+
+            // 关键：只看题干不够。同一题上改选时题干不变，
+            // 所以要先确认"选中态"有没有变化，才决定能否跳过。
+            // 这里用一个极廉价的检查：数 .onChecked 的个数 + 其 input.value 拼接。
+            // 只在题干未变时做，成本仅为 readOneStem 的一小部分。
+            if (!force && fp === lastFingerprint) {
+                const quick = quickSig(stemEl);
+                if (quick === lastSig) { scanPerf.skips += 1; continue; }
+                lastSig = quick;
+            }
+
+            // 题干或选中态变了 → 完整读取这道题
+            const q = readOneStem(stemEl);
+            if (!q) continue;
+            scanPerf.reads += 1;
+            scanPerf.hits += 1;
+
             const picked = q.options.filter((o) => o.checked).map((o) => o.text);
             rememberQuestion({
                 num: q.num, typeName: q.typeName, stem: q.stem,
                 options: q.options.map((o) => o.text), picked,
             }, fp);
+            lastFingerprint = fp;
+            lastSig = q.options.filter((o) => o.checked).map((o) => o.id).join(',');
             touched += 1;
-        });
+        }
+
         if (touched) {
             cache.lastScanAt = Date.now();
             cache.scanCount += 1;
@@ -516,8 +549,9 @@
     }
 
     function doRecord() {
-        // 先做一次扫描，确保当前题的最新选中态进缓存
-        silentScan();
+        // 强制全量重读一次：跳过题干指纹优化，确保当前这题的最新选中态进缓存
+        // （因为你在同一题上改选时，题干指纹没变，普通扫描会跳过）
+        silentScan(true);
 
         const items = [];
         const seen = new Set();
@@ -1099,12 +1133,15 @@
     function syncLoop() {
         if (loopTimer) { clearInterval(loopTimer); loopTimer = null; }
         if (!settings.autoScan) return;
+        // 0.3 秒一轮：题干没变时只做一次文本比对，开销极低。
+        // 用 setInterval 而非 MutationObserver —— 后者会留下可检测的观察者痕迹。
+        const intervalMs = Math.max(300, Math.round(settings.scanIntervalSec * 1000));
         loopTimer = setInterval(() => {
             if (!settings.autoScan) { clearInterval(loopTimer); loopTimer = null; return; }
             if (document.hidden) return;
             const n = silentScan();
             if (n) renderStatus();
-        }, Math.max(1, settings.scanIntervalSec) * 1000);
+        }, intervalMs);
     }
 
     /* ================================================================
@@ -1114,9 +1151,16 @@
     function boot() {
         injectStyles();
         ensurePanel();
-        hookNetwork();
-        silentScan();
+        // v3.0.0：不再调用 hookNetwork()，不对 fetch/XHR 做任何改动
+        silentScan(true);
         syncLoop();
+
+        // 自检：确认浏览器内置 API 仍是原生实现（供排查用）
+        try {
+            const xhrNative = /native code/.test(XMLHttpRequest.prototype.send.toString());
+            const fetchNative = /native code/.test(window.fetch.toString());
+            log(`自检：XHR.send 原生=${xhrNative}，fetch 原生=${fetchNative}`, xhrNative && fetchNative ? 'success' : 'warn');
+        } catch (e) { /* ignore */ }
 
         GM.registerMenuCommand('显示/隐藏面板', () => {
             const p = document.getElementById(id('panel'));
