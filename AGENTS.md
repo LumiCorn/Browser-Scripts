@@ -25,6 +25,7 @@ Browser-Scripts/
 │   └── material-design-3-components/
 ├── ZhiHuiShu-WenDa-Autoscript/        # 智慧树问答自动化 v3.5.0（最复杂，3093 行）
 ├── ZhiHuiShu-Title-Status/            # 智慧树标题状态 v1.3.0（444 行，纯执行无 UI）
+├── ZhiHuiShu-Exam-Answer-Merger/      # 智慧树答案采集与题库合并 v2.0.0（.bak 加解密 + 静默缓存 + 合并）
 └── Userscript-Template/               # 脚本通用模板 v1.1.0（794 行）
 ```
 
@@ -34,6 +35,7 @@ Browser-Scripts/
 | --- | --- | --- | --- |
 | 智慧树问答自动化 | **3.5.0** | `ZhiHuiShu-WenDa-Autoscript/zhihuishu-qa-automation.user.js` | AI 自动答题/提问，父子页面架构，M3 悬浮面板 |
 | 智慧树标题状态 | **1.3.0** | `ZhiHuiShu-Title-Status/zhihuishu-title-status.user.js` | 改标签页标题为「位置 - 用户名」，无 UI |
+| 智慧树答案采集与题库合并 | **2.0.0** | `ZhiHuiShu-Exam-Answer-Merger/zhihuishu-exam-answer-merger.user.js` | 后台静默缓存考试题目，手动「记录」快照，与 `.bak` 题库合并去重后导出 |
 | UserScript 模板 | **1.1.0** | `Userscript-Template/userscript-template.user.js` | 可复用骨架，复制开新项目 |
 
 ---
